@@ -17,6 +17,9 @@ WS=$P-ws
 SOCK=$P-sock
 STORE=$P-store
 VARLIB=$P-varlib
+ENGINE2=$P-engine2
+STORE2=$P-store2
+LIMITS_IMAGE=engine-trial-limits   # built by the kit from /kit/limits (section 7)
 
 # Every image is pinned by the digest of a multi-platform index that lists linux/amd64 and linux/arm64.
 ENGINE_IMAGE='docker:29.10.2-dind-rootless@sha256:e56c5ebc87cf108b571f65b11955793eeeda593c7ef40565e368a222c28f9ad9'
@@ -26,14 +29,16 @@ BUSYBOX='busybox:1.37.0@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3
 # The minimal option set of the engine container. The filter file is read by the docker command in this container.
 MINIMAL=(--security-opt seccomp=/kit/seccomp-minimal.json --security-opt systempaths=unconfined
   --device /dev/net/tun --cap-drop ALL --cap-add SETUID --cap-add SETGID)
+# The engine with limits adds these to the minimal set: its start step runs as root of the container for a moment.
+LIMITS_OPTS=(--user 0 --security-opt writable-cgroups=true)
 PROXY_ENV=(-e HTTP_PROXY=http://proxy:8888 -e HTTPS_PROXY=http://proxy:8888 -e NO_PROXY=localhost,127.0.0.1
   -e http_proxy=http://proxy:8888 -e https_proxy=http://proxy:8888 -e no_proxy=localhost,127.0.0.1)
 
 CREATED=/run/engine-trial-created   # one line per object: <kind> <name>, written before the object is created
 STATE=/run/engine-trial-state       # results the RESULT line is built from
 START=$(date +%s)
-BODY_END=$((START + 780))           # the steps stop after 13 minutes
-WATCHDOG_AFTER=795                  # then the clean-up runs, each command limited, within the 15 minutes
+BODY_END=$((START + 1380))          # the steps stop after 23 minutes
+WATCHDOG_AFTER=1395                 # then the clean-up runs, each command limited, within the 25 minutes
 if [ "${ENGINE_TRIAL_SELFTEST:-}" = short-limit ]; then BODY_END=$((START + 60)); WATCHDOG_AFTER=15; fi
 CLEAN_END=$((START + WATCHDOG_AFTER + 90))
 
@@ -51,7 +56,7 @@ t() {
   timeout -k 5 "$lim" "$@"
 }
 
-# tc <seconds> <command...>: the same for the clean-up, which ends within the 15 minutes.
+# tc <seconds> <command...>: the same for the clean-up, which ends within the 25 minutes.
 tc() {
   local lim=$1; shift
   local rem=$(( CLEAN_END - $(date +%s) ))
@@ -246,7 +251,7 @@ engine() {
   done
   state options "none of the three worked"
   echo
-  echo "the engine did not come up with any of the three option sets; the later steps are skipped"
+  echo "the engine did not come up with any of the three option sets; sections 4 to 6 are skipped"
   return 1
 }
 
@@ -303,15 +308,184 @@ limits() {
   echo "nested docker run --privileged: $(t 120 docker exec "$WORKER" docker run --rm --privileged "$ALPINE" sh -c 'echo accepted' 2>&1 | tail -1 | cut -c1-240)"
 }
 
+# ---------------------------------------------------------------- 7. engine with limits
+
+stop_engine2() {
+  t 60 docker rm -f -v "$ENGINE2" >/dev/null 2>&1
+  t 30 docker volume rm "$STORE2" >/dev/null 2>&1
+  t 30 docker exec "$WORKER" sh -c 'rm -rf /sock/* /sock/.[!.]* 2>/dev/null' >/dev/null 2>&1
+  true
+}
+
+# engine2_errors: the start step's output and the error lines of the user manager and dockerd
+engine2_errors() {
+  echo "start step output (the container's log, last lines):"
+  t 30 docker logs "$ENGINE2" 2>&1 | tail -15 | cut -c1-300 | sed 's/^/  /'
+  local log
+  if [ "$(docker inspect -f '{{.State.Running}}' "$ENGINE2" 2>/dev/null)" = true ]; then
+    echo "user manager's view of the engine service:"
+    t 30 docker exec -u 1000 -e XDG_RUNTIME_DIR=/run/user/1000 -e DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus "$ENGINE2" \
+      sh -c 'systemctl --user is-system-running; systemctl --user --no-pager status docker.service 2>&1 | head -6' 2>&1 | cut -c1-200 | sed 's/^/  /'
+    log=$(t 30 docker exec -u 1000 "$ENGINE2" cat /run/user/1000/docker.service.log 2>&1)
+  else
+    log=$(t 30 docker cp "$ENGINE2:/run/user/1000/docker.service.log" - 2>&1 | tr -d '\000')
+  fi
+  echo "dockerd log lines with an error:"
+  echo "$log" | grep -iE 'error|fail|denied|not permitted|read-only' | grep -v 'level=info' | tail -15 | cut -c1-300 | sed 's/^/  /'
+}
+
+# try_engine2 <extra options...>: starts the engine with limits; 0 when a nested container ran,
+# 2 when the option writable-cgroups was refused, 1 otherwise
+try_engine2() {
+  stop_engine2
+  echo
+  echo "-- engine with limits: minimal set, ${LIMITS_OPTS[*]}, plus: ${*:-nothing}"
+  note "engine with limits: plus ${*:-nothing}"
+  record volume "$STORE2"
+  t 60 docker volume create --label "$LABEL" "$STORE2" >/dev/null 2>&1
+  local entry=() cmd=()
+  if [ "${ENGINE_TRIAL_SELFTEST:-}" = engine-fails ]; then
+    entry=(--entrypoint sh); cmd=(-c 'echo "start: self-test, the start step fails"; exit 1')
+  fi
+  record container "$ENGINE2"
+  local out
+  if ! out=$(t 120 docker run -d --name "$ENGINE2" --label "$LABEL" --network "container:$WORKER" \
+      --memory 2147483648 --memory-swap 2147483648 \
+      -v "$STORE2:/home/rootless/.local/share/docker" -v "$WS:/work" -v "$SOCK:/sock" \
+      "${MINIMAL[@]}" "${LIMITS_OPTS[@]}" "$@" "${entry[@]}" "$LIMITS_IMAGE" "${cmd[@]}" 2>&1); then
+    echo "the engine container did not start:"; echo "$out" | tail -5 | cut -c1-400 | sed 's/^/  /'
+    if echo "$out" | grep -qi 'writable-cgroups'; then
+      echo "option writable-cgroups: refused: $(echo "$out" | grep -i 'writable-cgroups' | tail -1 | cut -c1-400)"
+      return 2
+    fi
+    return 1
+  fi
+  echo "option writable-cgroups: accepted (the container was created and started)"
+  t 30 docker inspect -f '  engine container: user={{.Config.User}} apparmor={{.AppArmorProfile}} secopt=[{{range .HostConfig.SecurityOpt}}{{if eq (printf "%.8s" .) "seccomp="}} seccomp=(the kit filter file){{else}} {{.}}{{end}}{{end}} ] capadd={{.HostConfig.CapAdd}} cgroupns={{.HostConfig.CgroupnsMode}}' "$ENGINE2" 2>&1
+  local begin=$EPOCHREALTIME up=0 until=$(( $(date +%s) + 90 ))
+  while (( $(date +%s) < until && $(date +%s) < BODY_END )); do
+    if t 10 docker exec "$WORKER" docker version --format '{{.Server.Version}}' >/dev/null 2>&1; then up=1; break; fi
+    [ "$(docker inspect -f '{{.State.Running}}' "$ENGINE2" 2>/dev/null)" = true ] || break
+    sleep 0.5
+  done
+  local secs
+  secs=$(awk -v a="$EPOCHREALTIME" -v b="$begin" 'BEGIN{printf "%.1f", a-b}')
+  if [ $up = 1 ]; then
+    echo "engine with limits up: yes, it answered on the socket after ${secs}s"
+    t 30 docker exec "$WORKER" docker info --format '  nested engine: server={{.ServerVersion}} storage={{.Driver}} cgroupdriver={{.CgroupDriver}} secopts={{json .SecurityOptions}}' 2>&1
+    echo "first nested container:"
+    out=$(t 240 docker exec "$WORKER" docker run --rm "$ALPINE" sh -c 'id; echo nested-ok' 2>&1)
+    echo "$out" | tail -3 | sed 's/^/  /'
+    if echo "$out" | grep -q nested-ok; then return 0; fi
+    echo "the first nested container did not run"
+  else
+    echo "engine with limits up: no, after ${secs}s (running=$(docker inspect -f '{{.State.Running}}' "$ENGINE2" 2>/dev/null), exit code=$(docker inspect -f '{{.State.ExitCode}}' "$ENGINE2" 2>/dev/null))"
+  fi
+  engine2_errors
+  return 1
+}
+
+# engine2_processes: every process in the engine container's tree, as the machine's Docker sees it (--pid host),
+# with a nested container running
+engine2_processes() {
+  t 120 docker exec "$WORKER" docker run -d --name kit-sleeper "$ALPINE" sleep 3003 >/dev/null 2>&1
+  sleep 2
+  local epid
+  epid=$(docker inspect -f '{{.State.Pid}}' "$ENGINE2" 2>/dev/null)
+  echo "every process in the engine container's tree, as the machine's Docker sees it (--pid host), a nested sleep 3003 running:"
+  record container "$PIDS"
+  t 60 docker run --rm --name "$PIDS" --label "$LABEL" --pid host --network none --entrypoint ps "$SELF" -eo uid=,pid=,ppid=,args= 2>&1 |
+    awk -v root="$epid" '
+      { uid[$2]=$1; ppid[$2]=$3; line=""; for (i=4;i<=NF;i++) line=line (i>4?" ":"") $i; cmd[$2]=line; order[n++]=$2 }
+      END {
+        printf "  %-8s %-8s %s\n", "UID", "PID", "COMMAND"; shown=0; zero=0
+        for (k=0;k<n;k++) { p=order[k]; q=p; inside=0
+          for (d=0; d<64 && q!="" && q!=0; d++) { if (q==root) { inside=1; break } q=ppid[q] }
+          if (!inside) continue
+          printf "  %-8s %-8s %s\n", uid[p], p, substr(cmd[p],1,140); shown++
+          if (uid[p]==0) zero++
+        }
+        if (!shown) printf "  (no process found under the engine container, pid %s, among %d processes listed)\n", root, n
+        else printf "processes in the tree: %d, of them with uid 0: %d\n", shown, zero
+      }'
+  t 60 docker exec "$WORKER" docker rm -f kit-sleeper >/dev/null 2>&1
+}
+
+limits_engine() {
+  heading "7. The engine with limits"
+  echo "machine's Docker: $(t 30 docker version --format 'server={{.Server.Version}} api={{.Server.APIVersion}}' 2>&1)"
+  stop_engine
+  echo "the engine of section 3 is stopped"
+  local blog=/run/engine-trial-build.log blimit=600 bstart rc
+  [ "${ENGINE_TRIAL_SELFTEST:-}" = build-slow ] && blimit=5
+  bstart=$(date +%s)
+  note "building the image of the engine with limits (a few minutes the first time; at most ${blimit}s)"
+  t "$blimit" docker build --progress plain -t "$LIMITS_IMAGE" /kit/limits > "$blog" 2>&1; rc=$?
+  if [ $rc != 0 ]; then
+    if [ $rc = 124 ] || [ $rc = 137 ]; then
+      echo "not tried: the build did not finish (time limit ${blimit}s, exit $rc); its last lines:"
+    else
+      echo "not tried: the build failed (exit $rc); its last lines:"
+    fi
+    tail -12 "$blog" | cut -c1-300 | sed 's/^/  /'
+    return 0
+  fi
+  echo "image $LIMITS_IMAGE built in $(( $(date +%s) - bstart ))s"
+  grep -E '^#[0-9]+ [0-9.]+ (Need to get|setuid files left)' "$blog" | sed -E 's/^#[0-9]+ [0-9.]+ //' | cut -c1-200 | sed 's/^/  /'
+
+  state limits_engine no
+  state limits "not tried"
+  local extra up=0
+  for extra in "" "--security-opt apparmor=unconfined" "--security-opt apparmor=rootlesskit"; do
+    # shellcheck disable=SC2086
+    try_engine2 $extra; rc=$?
+    if [ $rc = 0 ]; then up=1; state limits_engine yes; echo "engine with limits: up with the extra options: ${extra:-none}"; break; fi
+    if [ $rc = 2 ]; then echo "the AppArmor fallbacks are not tried: they cannot help when the option itself is refused"; break; fi
+  done
+  if [ $up = 0 ]; then echo; echo "the engine with limits did not come up; its checks are skipped"; return 0; fi
+
+  echo
+  t 30 docker exec "$WORKER" docker info --format 'nested engine: cgroup driver={{.CgroupDriver}} cgroup version={{.CgroupVersion}} memory limit={{.MemoryLimit}}' 2>&1
+  local m oom next
+  m=$(t 120 docker exec "$WORKER" docker run --rm -m 64m "$ALPINE" cat /sys/fs/cgroup/memory.max 2>&1 | tail -1)
+  echo "nested docker run -m 64m sees memory.max = $m"
+  echo "engine container on the machine's Docker before the allocation: $(docker inspect -f 'running={{.State.Running}} OOMKilled={{.State.OOMKilled}}' "$ENGINE2" 2>&1)"
+  t 120 docker exec "$WORKER" docker run --name kit-oom -m 64m "$ALPINE" dd if=/dev/zero of=/dev/null bs=200M count=1 >/dev/null 2>&1
+  oom=$(t 30 docker exec "$WORKER" docker inspect -f 'exit code={{.State.ExitCode}} OOMKilled={{.State.OOMKilled}}' kit-oom 2>&1)
+  echo "a 200 MB allocation (dd bs=200M) in a container with -m 64m: $oom"
+  t 120 docker exec "$WORKER" docker run --name kit-next "$ALPINE" true >/dev/null 2>&1
+  next=$(t 30 docker exec "$WORKER" docker inspect -f 'exit code={{.State.ExitCode}} OOMKilled={{.State.OOMKilled}}' kit-next 2>&1)
+  echo "the container started right after it: $next"
+  t 60 docker exec "$WORKER" docker rm -f kit-oom kit-next >/dev/null 2>&1
+  echo "engine container on the machine's Docker after the allocation: $(docker inspect -f 'running={{.State.Running}} OOMKilled={{.State.OOMKilled}}' "$ENGINE2" 2>&1)"
+  if [ "$m" = 67108864 ] && echo "$oom" | grep -q 'OOMKilled=true'; then
+    state limits applied; echo "limits: applied (memory.max is 64 MiB and the allocation was killed)"
+  else
+    state limits "not applied"; echo "limits: not applied"
+  fi
+
+  echo
+  echo "-- feature battery against the engine with limits"
+  local log=/run/engine-trial-battery2
+  t 480 docker exec -i -e ALPINE="$ALPINE" -e BUSYBOX="$BUSYBOX" "$WORKER" bash -s < /kit/battery.sh 2>&1 | tee "$log"
+  state battery2 "$(grep -c '^PASS ' "$log")/13"
+  echo "battery against the engine with limits: $(grep -c '^PASS ' "$log") of 13 passed"
+
+  echo
+  engine2_processes
+}
+
 # ---------------------------------------------------------------- body, supervisor, clean-up
 
 body() {
   facts
   if ! base; then state stopped "the base did not come up"; return; fi
-  if ! engine; then return; fi
-  battery
-  processes
-  limits
+  if engine; then
+    battery
+    processes
+    limits
+  fi
+  limits_engine
 }
 
 cleanup() {
@@ -343,17 +517,21 @@ cleanup() {
 }
 
 result_line() {
-  local engine=no battery=0/13 options="not reached" stopped=""
+  local engine=no battery=0/13 options="not reached" stopped="" lup="not tried" lim="not tried" battery2=0/13
   # shellcheck disable=SC1090
   [ -s "$STATE" ] && while IFS='=' read -r k v; do
-    case $k in engine) engine=$v ;; battery) battery=$v ;; options) options=$v ;; stopped) stopped=$v ;; esac
+    case $k in
+      engine) engine=$v ;; battery) battery=$v ;; options) options=$v ;; stopped) stopped=$v ;;
+      limits_engine) lup=$v ;; limits) lim=$v ;; battery2) battery2=$v ;;
+    esac
   done < "$STATE"
   if [ -n "$stopped" ]; then
     echo "STOPPED: $stopped"
     [ -s /run/engine-trial-battery ] && [ "$battery" = 0/13 ] && battery="$(grep -c '^PASS ' /run/engine-trial-battery)/13"
+    [ -s /run/engine-trial-battery2 ] && [ "$battery2" = 0/13 ] && battery2="$(grep -c '^PASS ' /run/engine-trial-battery2)/13"
   fi
   echo
-  echo "RESULT: engine up=$engine battery=$battery options=$options"
+  echo "RESULT: engine up=$engine battery=$battery options=$options limits-engine up=$lup limits=$lim battery2=$battery2"
 }
 
 kill_tree() {
@@ -389,7 +567,7 @@ main() {
   : > "$CREATED"; : > "$STATE"
   trap 'finish "interrupted"' INT
   trap 'finish "stopped by a signal"' TERM
-  trap 'finish "the 15-minute time limit was reached"' USR1
+  trap 'finish "the 25-minute time limit was reached"' USR1
   body &
   BODY=$!
   ( sleep "$WATCHDOG_AFTER"; kill -USR1 $$ ) >/dev/null 2>&1 &

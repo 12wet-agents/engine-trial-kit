@@ -1,0 +1,29 @@
+[Unit]
+Description=Docker Application Container Engine (Rootless), engine with limits
+Requires=dbus.socket
+
+[Service]
+Environment=PATH=/usr/local/bin:/sbin:/usr/sbin:/usr/bin:/bin
+EnvironmentFile=-/etc/engine/dockerd.env
+# rootlesskit with the flags of the docker:dind-rootless entrypoint; the systemd cgroup driver gives the limits
+ExecStart=/usr/local/bin/rootlesskit --net=slirp4netns --mtu=1500 --disable-host-loopback --port-driver=builtin --copy-up=/etc --copy-up=/run docker-init -- dockerd --host=unix:///sock/docker.sock --exec-opt native.cgroupdriver=systemd
+ExecReload=/bin/kill -s HUP $MAINPID
+TimeoutSec=0
+RestartSec=2
+Restart=always
+StartLimitBurst=3
+StartLimitInterval=60s
+LimitNOFILE=infinity
+LimitNPROC=infinity
+LimitCORE=infinity
+TasksMax=infinity
+Delegate=yes
+Type=notify
+NotifyAccess=all
+KillMode=mixed
+# no journald here: dockerd's output goes to a file the kit reads
+StandardOutput=append:/run/user/1000/docker.service.log
+StandardError=inherit
+
+[Install]
+WantedBy=default.target
